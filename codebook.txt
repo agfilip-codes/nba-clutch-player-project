@@ -1,0 +1,164 @@
+NBA CLUTCH PLAYER PROJECT: CODEBOOK
+Author: Adrian Filip
+
+======================================================================
+1. DATA OVERVIEW
+======================================================================
+
+File: clutch_all_seasons_filtered.csv
+
+Unit of observation: one player in one regular season (a "player-season",
+for example "Al Horford, 2016-17").
+
+Seasons: 2016-17 through 2025-26, regular season games only.
+
+Rows: 737 player-seasons from 223 different players. Only player-seasons
+with at least 40 total clutch attempts (CL_FGA + 0.44 * CL_FTA) are kept.
+The full pull before this cutoff (clutch_all_seasons.csv) has 4,651 rows.
+
+Source: NBA.com stats (https://www.nba.com/stats), downloaded with the
+nba_api Python package using nba_data_pulling.py. The cutoff was applied by
+check_data.py.
+
+Clutch definition: the last 5 minutes of a game with the score within
+5 points (either team ahead or behind).
+
+How to read the prefixes:
+  CL_  season totals during clutch time only
+  RS_  season totals over all regular season games (the clutch games and
+       clutch minutes are included in these totals)
+  NC_  non-clutch version, built in R as regular season minus clutch
+
+Units: counts and minutes are season totals. Percentages and usage rate are
+stored as proportions between 0 and 1 (0.55 means 55%).
+
+Missing data: none in the CSV. One column built in R (NC_FG3_PCT) has
+3 missing values (about 0.4% of rows), for players with zero non-clutch
+three-point attempts. These are imputed with K-nearest neighbors (5 neighbors)
+inside the modeling recipe.
+
+======================================================================
+2. VARIABLES IN THE CSV
+======================================================================
+
+Format:  NAME (type): description. [role]
+
+IDENTIFIERS AND LABELS (never used as predictors)
+
+PLAYER_ID (integer): NBA.com player ID. [identifier]
+PLAYER_NAME (text): player's name. [identifier]
+SEASON (text): season label, such as "2016-17". [identifier]
+RS_TEAM_ABBREVIATION (text): team abbreviation reported by NBA.com for that
+  player-season. [not used]
+
+OUTCOME
+
+CL_TS_PCT (numeric): clutch true shooting percentage, equal to
+  CL_PTS / (2 * (CL_FGA + 0.44 * CL_FTA)). Calculated by
+  nba_data_pulling.py, not supplied by the NBA. [OUTCOME]
+
+CLUTCH TOTALS (used to build the outcome, the cutoff, and the non-clutch
+variables; never used as predictors)
+
+CL_GP (integer): games in which the player had clutch time. [not used]
+CL_MIN (numeric): total minutes played in clutch time. [used to build NC_]
+CL_FGM (integer): clutch field goals made. [not used]
+CL_FGA (integer): clutch field goal attempts. [used for outcome, cutoff, NC_]
+CL_FG3M (integer): clutch three-pointers made. [used to build NC_FG3_PCT]
+CL_FG3A (integer): clutch three-point attempts. [used to build NC_]
+CL_FTM (integer): clutch free throws made. [used to build NC_FT_PCT]
+CL_FTA (integer): clutch free throw attempts. [used for outcome, cutoff, NC_]
+CL_PTS (integer): clutch points. [used for outcome and NC_]
+CL_AST (integer): clutch assists. [used to build NC_AST]
+CL_TOV (integer): clutch turnovers. [used to build NC_TOV]
+
+REGULAR SEASON VARIABLES
+
+RS_AGE (numeric): player's age that season, as reported by NBA.com.
+  [predictor in all models]
+RS_USG_PCT (numeric): usage rate, the share of team plays a player uses while
+  on the floor. Includes clutch possessions and could not be split into a
+  non-clutch version. [predictor in all models except the one-variable ones]
+RS_GP (integer): regular season games played. [used for minutes per game]
+RS_MIN (numeric): total regular season minutes. [used for minutes per game]
+RS_PTS (integer): total regular season points. [used to build NC_PTS]
+RS_FGA (integer): regular season field goal attempts.
+  [used to build NC_FGA; predictor in the all-regular-season comparison]
+RS_FG3M (integer): regular season three-pointers made.
+  [used to build NC_FG3_PCT]
+RS_FG3A (integer): regular season three-point attempts.
+  [used to build NC_FG3A; predictor in the all-regular-season comparison]
+RS_FTM (integer): regular season free throws made. [used to build NC_FT_PCT]
+RS_FTA (integer): regular season free throw attempts.
+  [used to build NC_FTA; predictor in the all-regular-season comparison]
+RS_FT_PCT (numeric): regular season free throw percentage.
+  [predictor in the all-regular-season comparison]
+RS_FG3_PCT (numeric): regular season three-point percentage.
+  [predictor in the all-regular-season comparison]
+RS_AST (integer): regular season assists.
+  [used to build NC_AST; predictor in the all-regular-season comparison]
+RS_TOV (integer): regular season turnovers.
+  [used to build NC_TOV; predictor in the all-regular-season comparison]
+RS_TS_PCT (numeric): regular season true shooting percentage, as reported by
+  NBA.com. [predictor in the all-regular-season comparison]
+
+HELPER COLUMNS ADDED BY check_data.py (not used as predictors)
+
+attempts (numeric): total clutch attempts, CL_FGA + 0.44 * CL_FTA. Used for
+  the 40-attempt cutoff and for one EDA plot.
+year (integer): first year of the season label (for example 2016 for
+  "2016-17"). Used to match each player with the same player's next season
+  when checking season-to-season reliability.
+
+======================================================================
+3. VARIABLES BUILT IN R (not in the CSV)
+======================================================================
+
+Non-clutch (NC) variables remove the clutch shots from the regular season
+statistics, so the predictors do not overlap with the outcome.
+
+NC_MIN_PER_GAME (numeric): non-clutch minutes per game,
+  (RS_MIN - CL_MIN) / RS_GP. [predictor]
+NC_FGA (numeric): non-clutch field goal attempts, RS_FGA - CL_FGA. [predictor]
+NC_FG3A (numeric): non-clutch three-point attempts, RS_FG3A - CL_FG3A.
+  [predictor]
+NC_FTA (numeric): non-clutch free throw attempts, RS_FTA - CL_FTA. [predictor]
+NC_AST (numeric): non-clutch assists, RS_AST - CL_AST. [predictor]
+NC_TOV (numeric): non-clutch turnovers, RS_TOV - CL_TOV. [predictor]
+NC_PTS (numeric): non-clutch points, RS_PTS - CL_PTS. [used to build
+  NC_TS_PCT]
+NC_TS_PCT (numeric): non-clutch true shooting percentage,
+  NC_PTS / (2 * (NC_FGA + 0.44 * NC_FTA)). [predictor]
+NC_FT_PCT (numeric): non-clutch free throw percentage,
+  (RS_FTM - CL_FTM) / NC_FTA. [predictor]
+NC_FG3_PCT (numeric): non-clutch three-point percentage,
+  (RS_FG3M - CL_FG3M) / NC_FG3A. [predictor; 3 missing values, imputed]
+
+RS_MIN_PER_GAME (numeric): regular season minutes per game,
+  RS_MIN / RS_GP. [used only in the all-regular-season comparison models]
+
+Interaction terms created inside the modeling recipe (products of two
+normalized predictors):
+  NC_MIN_PER_GAME x RS_AGE
+  RS_USG_PCT x NC_TS_PCT
+  NC_FTA x NC_FT_PCT
+
+======================================================================
+4. PREDICTORS USED BY EACH MODEL
+======================================================================
+
+Non-clutch models (final modeling set): RS_AGE, NC_MIN_PER_GAME, NC_FGA,
+  NC_FG3A, NC_FTA, NC_FT_PCT, NC_FG3_PCT, NC_AST, NC_TOV, NC_TS_PCT,
+  RS_USG_PCT (11 predictors), plus the 3 interaction terms above. Used by the
+  full non-clutch linear regression, elastic net, random forest, boosted
+  tree, pruned decision tree, and neural network.
+
+One-variable linear regression (non-clutch): NC_TS_PCT only.
+
+All-regular-season comparison models (linear regression only): RS_AGE,
+  RS_MIN_PER_GAME, RS_FGA, RS_FG3A, RS_FTA, RS_FT_PCT, RS_FG3_PCT, RS_AST,
+  RS_TOV, RS_TS_PCT, RS_USG_PCT, plus the interaction terms.
+
+One-variable linear regression (all regular season): RS_TS_PCT only.
+
+Outcome for every model: CL_TS_PCT.

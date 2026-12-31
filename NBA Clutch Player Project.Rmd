@@ -1,0 +1,747 @@
+---
+title: "NBA Clutch Player Project"
+author: "Adrian Filip"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE, echo=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(tidyverse)
+library(tidymodels)
+library(naniar)
+library(corrplot)
+library(GGally)
+library(janitor)
+#library(vip)
+library(kableExtra)
+tidymodels_prefer()
+
+```
+
+
+# Introduction
+
+Basketball fans and analysts often talk about "clutch" players, the ones who perform best when a game is on the line. The NBA defines clutch time as the last five minutes of a game when the score is within five points. These moments are rare, so even star players take only a small number of shots in them, which makes clutch statistics noisy. This project asks how much of a player's clutch shooting can be predicted from how they play during non-clutch time.
+
+The outcome is clutch true shooting (clutch TS) percentage, which measures scoring efficiency by crediting threes and free throws as well as field goals: $TS = \frac{PTS}{2(FGA + 0.44 \times FTA)}$, where PTS is points, FGA is field goal attempts, and FTA is free throw attempts. Because TS% is a continuous number, this is a regression problem. The predictors are non-clutch statistics, meaning regular season statistics with the clutch time removed, such as age, minutes per game, TS%, usage rate (the share of team possessions a player uses), free throw and three-point shooting percentages, and assist and turnover totals. The goal is mainly predictive, with a descriptive side: which parts of a player's non-clutch profile are most useful for predicting clutch efficiency. I fit six types of models and compared them using cross-validation.
+
+Each row is one player in one season, so a row looks like "Al Horford, 2016-17." Players change from year to year, so each season is treated as its own observation. To reduce noise, only player-seasons with at least 40 total clutch shooting attempts (field goal attempts plus 0.44 times free throw attempts) are kept.
+
+\newpage
+
+# Data
+
+The data come from NBA.com’s official stats site (National Basketball Association, n.d.), accessed in Python through the unofficial nba_api package (Patel, n.d.). A script, nba_data_pulling.py, downloads clutch and regular season stats for each season from 2016-17 to 2025-26, merges them by player, computes clutch TS%, and saves the result as clutch_all_seasons.csv. A second script, check_data.py, applies the attempt cutoff. It computed the season-to-season correlation of clutch TS% for minimum cutoffs of 5, 10, 15, 20, 30, 40, and 50 attempts (using FGA + 0.44*FTA). Reliability rose with the cutoff and leveled off at 40 (r = 0.19 at both 40 and 50), so higher cutoffs only cost sample size. Keeping 40 leaves 737 player-seasons from 223 different players (out of 4,651 in the full pull), saved as clutch_all_seasons_filtered.csv, the file used in this report. Both scripts are included with this submission.
+
+
+```{r, echo=FALSE}
+cutoff_tbl <- tibble(
+  `Cutoff (attempts)` = c(5, 10, 15, 20, 30, 40, 50),
+  `Player-seasons`    = c(2864, 2206, 1805, 1501, 1030, 737, 528),
+  `Season-to-season r` = c(0.10, 0.12, 0.12, 0.15, 0.16, 0.19, 0.19)
+)
+
+cutoff_tbl %>%
+  kable(caption = "Sample size and reliability of clutch TS percent by attempt cutoff") %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+Clutch games are part of the regular season, so the regular season statistics include the same shots that make up the outcome. To remove this overlap, I built non-clutch (NC) versions of the statistics in R by subtracting the clutch totals from the regular season totals (for example, NC minutes per game is (RS minutes - clutch minutes) / games played, and NC TS% is computed from NC points and attempts). Age and usage rate could not be split this way, so usage still includes clutch possessions. The outcome is clutch TS%, and the predictors are 11 numeric variables: age, usage rate, and the NC versions of minutes per game, field goal attempts, three-point attempts, free throw attempts, free throw and three-point percentage, assists, turnovers, and TS%. There are no categorical predictors, so no dummy variables are needed.
+
+Clutch TS%, minutes per game, the NC columns, and the 40-attempt cutoff were calculated or chosen for this project and are not part of the NBA’s own data.
+
+The files from Python have no missing values (the only blanks in the full data are clutch TS% for players with zero clutch attempts, which the cutoff removes). After building the NC columns, the only missing values are 3 (0.4% of rows) of NC three-point percentage, for players with zero non-clutch three-point attempts. Because these gaps are structural, I kept the rows and filled them with K-nearest neighbors imputation (5 neighbors) inside the recipe, so the values are learned from the training data only.
+
+\newpage
+
+
+
+# Loading the Data
+
+```{r}
+nba <- read.csv("../nba_clutch_player_project/clutch_all_seasons_filtered.csv")
+
+nba <- nba %>%
+  mutate(
+    RS_MIN_PER_GAME = RS_MIN / RS_GP,
+    NC_MIN_PER_GAME = (RS_MIN - CL_MIN) / RS_GP,
+    NC_FGA   = RS_FGA   - CL_FGA,
+    NC_FG3A  = RS_FG3A  - CL_FG3A,
+    NC_FTA   = RS_FTA   - CL_FTA,
+    NC_AST   = RS_AST   - CL_AST,
+    NC_TOV   = RS_TOV   - CL_TOV,
+    NC_PTS   = RS_PTS   - CL_PTS,
+    NC_TS_PCT  = NC_PTS / (2 * (NC_FGA + 0.44 * NC_FTA)),
+    NC_FT_PCT  = (RS_FTM - CL_FTM) / NC_FTA,
+    NC_FG3_PCT = (RS_FG3M - CL_FG3M) / NC_FG3A
+  ) %>%
+  select(-RS_MIN, -RS_GP)
+
+```
+
+\newpage
+
+
+
+# Exploratory Data Analysis
+
+# 1. Correlation Matrix
+```{r}
+nba %>%
+  select(CL_TS_PCT, RS_AGE, NC_MIN_PER_GAME, NC_FGA, NC_FG3A, NC_FTA, NC_FT_PCT,
+         NC_FG3_PCT, NC_AST, NC_TOV, NC_TS_PCT, RS_USG_PCT) %>%
+  cor(use = "pairwise.complete.obs") %>%
+  corrplot(type = "lower", diag = FALSE, method = "color",
+           addCoef.col = "black", number.cex = 0.6, tl.cex = 0.7)
+```
+
+The correlation matrix shows that non-clutch TS% is the only predictor with a meaningful relationship with clutch TS% (r = 0.30). Every other predictor is weakly correlated with the outcome. Free throw percentage (0.10), age (0.09), and free throw attempts (0.09) are next, and the volume stats (minutes per game, field goal attempts, three-point attempts, assists, turnovers, usage) are all within 0.04 of zero. This fits the idea that how much a player shoots says little about how efficiently he shoots in the clutch.
+
+The matrix also shows collinearity among the predictors. Turnovers are strongly correlated with assists (0.74), field goal attempts (0.64), and free throw attempts (0.64), and usage is strongly correlated with free throw attempts (0.65), field goal attempts (0.61), and turnovers (0.58). This makes sense, since players who handle the ball more do more of everything. Collinearity like this can make coefficients in a plain linear regression unstable, so models that handle correlated predictors, like elastic net and tree-based methods, should be useful here.
+
+\newpage
+
+# 2. Histogram of Clutch TS% (the response variable)
+```{r}
+ggplot(nba, aes(x = CL_TS_PCT)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  labs(title = "Distribution of Clutch TS%",
+       x = "Clutch TS%", y = "Number of Players") +
+  theme_bw()
+
+summary(nba$CL_TS_PCT)
+sd(nba$CL_TS_PCT)
+```
+
+Based on the histogram, it appears that Clutch TS% is roughly normally distributed in this data (bell curve, mean and median roughly equal), centered at about 56% Clutch TS. There appears to be a couple outliers on each tail, but nothing too abnormal. 
+
+\newpage
+
+# 3. Scatterplot of Clutch TS% vs. Non-Clutch TS% 
+
+```{r}
+nba_lab <- nba %>%
+  mutate(resid = CL_TS_PCT - predict(lm(CL_TS_PCT ~ NC_TS_PCT, data = nba))) %>%
+  slice_max(abs(resid), n = 5)
+
+ggplot(nba, aes(x = NC_TS_PCT, y = CL_TS_PCT)) +
+  geom_point(alpha = 0.5, color = "steelblue") +
+  geom_smooth(method = "lm", color = "red", se = FALSE) +
+  geom_text(data = nba_lab, aes(label = paste(PLAYER_NAME, SEASON)),
+            size = 2.5, vjust = -0.7) +
+  labs(x = "Non-Clutch TS%", y = "Clutch TS%") +
+  theme_bw()
+```
+
+From the correlation matrix, the highest correlation involving clutch TS% was with non-clutch TS%, at 0.30. The scatterplot labels the five players farthest from the trend line: Victor Oladipo 2018-19, Jalen Williams 2023-24, and Jerami Grant 2025-26 had much higher clutch TS% than their non-clutch TS% would predict, while Jaren Jackson Jr. 2025-26 and Andrew Wiggins 2018-19 had much lower. This is expected to happen because with some luck and a minimum cutoff of only 40 shots, it is possible for the occasional player to be way off from their expected clutch TS%. I interpret this as simply part of noise, so I will not remove any outliers.
+
+\newpage
+
+# 4. Clutch TS% vs. Clutch Attempts
+
+```{r}
+ggplot(nba, aes(x = attempts, y = CL_TS_PCT)) +
+  geom_point(alpha = 0.4, color = "steelblue") +
+  geom_hline(yintercept = mean(nba$CL_TS_PCT), color = "red") +
+  labs(x = "Clutch Attempts (FGA + 0.44 * FTA)", y = "Clutch TS%") +
+  theme_bw()
+```
+
+Clutch TS% is much more spread out for players near the 40-attempt cutoff and tightens as attempts increase. This is consistent with small samples producing noisier efficiency values, and supports treating clutch TS% as a noisy outcome.
+
+\newpage
+
+# Train/Test Splitting
+
+```{r}
+set.seed(42)
+
+#############################################################################################
+
+nba_split <- initial_split(nba, prop = 0.80, strata = CL_TS_PCT)
+nba_train <- training(nba_split)
+nba_test  <- testing(nba_split)
+
+nrow(nba_train)
+nrow(nba_test)
+
+nba_folds <- vfold_cv(nba_train, v = 10, strata = CL_TS_PCT)
+
+#############################################################################################
+
+summary(nba_train$CL_TS_PCT)
+summary(nba_test$CL_TS_PCT)
+```
+
+I used an 80-20 split because I wanted to give a good amount of data to each fold in the cross-validation while still keeping a good number of rows for the test set. This gives 589 rows for training and about 148 for testing. With 10-fold cross-validation, each fold holds out about 59 training rows. I stratified on clutch TS% so the response variable is similarly distributed in the training and test sets. That makes the test a fair one, since the test data won't look different from the training data just by luck.
+
+\newpage
+
+# Recipe(s)
+```{r}
+nba_recipe <- recipe(CL_TS_PCT ~ RS_AGE + RS_MIN_PER_GAME + RS_FGA + RS_FG3A +
+                       RS_FTA + RS_FT_PCT + RS_FG3_PCT + RS_AST + RS_TOV +
+                       RS_TS_PCT + RS_USG_PCT,
+                     data = nba_train) %>%
+  step_normalize(all_numeric_predictors()) %>%
+  step_interact(terms = ~ RS_MIN_PER_GAME:RS_AGE + RS_USG_PCT:RS_TS_PCT +
+                  RS_FTA:RS_FT_PCT) %>%
+  step_normalize(all_numeric_predictors())
+
+#############################################################################################
+
+nba_recipe_nc <- recipe(CL_TS_PCT ~ RS_AGE + NC_MIN_PER_GAME + NC_FGA + NC_FG3A +
+                          NC_FTA + NC_FT_PCT + NC_FG3_PCT + NC_AST + NC_TOV +
+                          NC_TS_PCT + RS_USG_PCT, data = nba_train) %>%
+  step_impute_knn(NC_FG3_PCT, neighbors = 5) %>%
+  step_normalize(all_numeric_predictors()) %>%
+  step_interact(terms = ~ NC_MIN_PER_GAME:RS_AGE + RS_USG_PCT:NC_TS_PCT +
+                  NC_FTA:NC_FT_PCT) %>%
+  step_normalize(all_numeric_predictors())
+
+```
+
+I used two recipes. The first, built from all regular season statistics, is used only for the linear regression comparison. The second uses the non-clutch (NC) versions of the statistics and is the main recipe for the project, used for every other model. Both predict clutch TS% from 11 numeric predictors. In the non-clutch recipe, K-nearest neighbors imputation (5 neighbors) first fills in the 3 missing values of non-clutch three-point percentage. All predictors are then centered and scaled, so every variable is on the same scale, which matters most for elastic net and the neural network because their penalties treat all coefficients equally. Next, three interaction terms are added: minutes per game and age (does workload matter more for older players), usage and TS% (do high-usage, efficient scorers hold up in the clutch), and free throw attempts and free throw percentage. The interactions are built after the first normalization, so they are made from centered variables and are less correlated with their own main effects, and the columns are normalized once more afterward. There are no categorical predictors, so no dummy variables are needed. The tree models do not need scaling or interactions, but I used the same recipe for all models so they see the same inputs. The one-variable linear models use a bare recipe with a single predictor (TS%).
+
+\newpage
+
+
+
+# Model #1: Linear Regression
+```{r}
+
+lm_spec <- linear_reg() %>%
+  set_engine("lm")
+
+#############################################################################################
+
+lm_wf <- workflow() %>%
+  add_model(lm_spec) %>%
+  add_recipe(nba_recipe)
+
+lm_res <- fit_resamples(lm_wf, resamples = nba_folds)
+
+#############################################################################################
+
+lm_wf_nc <- workflow() %>%
+  add_model(lm_spec) %>%
+  add_recipe(nba_recipe_nc)
+
+lm_res_nc <- fit_resamples(lm_wf_nc, resamples = nba_folds)
+
+#############################################################################################
+
+nba_recipe_simple <- recipe(CL_TS_PCT ~ RS_TS_PCT, data = nba_train)
+
+simple_wf <- workflow() %>%
+  add_model(lm_spec) %>%
+  add_recipe(nba_recipe_simple)
+
+simple_res <- fit_resamples(simple_wf, resamples = nba_folds)
+
+#############################################################################################
+
+nba_recipe_nc_simple <- recipe(CL_TS_PCT ~ NC_TS_PCT, data = nba_train)
+
+simple_nc_wf <- workflow() %>%
+  add_model(lm_spec) %>%
+  add_recipe(nba_recipe_nc_simple)
+
+simple_nc_res <- fit_resamples(simple_nc_wf, resamples = nba_folds)
+
+#############################################################################################
+
+lm_compare <- bind_rows(
+  collect_metrics(lm_res)        %>% mutate(model = "Full, all regular season"),
+  collect_metrics(lm_res_nc)     %>% mutate(model = "Full, non-clutch"),
+  collect_metrics(simple_res)    %>% mutate(model = "RS TS% only"),
+  collect_metrics(simple_nc_res) %>% mutate(model = "NC TS% only")
+) %>%
+  select(model, .metric, mean, std_err) %>%
+  pivot_wider(names_from = .metric, values_from = c(mean, std_err)) %>%
+  select(Model = model,
+         RMSE = mean_rmse, `RMSE SE` = std_err_rmse,
+         `R-squared` = mean_rsq, `R-squared SE` = std_err_rsq)
+
+lm_compare %>%
+  kable(digits = 4, caption = "Cross-validated results for the linear regression models") %>%
+  kable_styling(latex_options = "hold_position")
+
+
+```
+
+I fit four linear regression models, all with 10-fold cross-validation stratified on clutch TS% using the training set. Linear regression has nothing to tune, so each model was simply fit and scored on the held-out fold in every round. The four models cross two choices: all predictors or one predictor, and regular season statistics (which include the clutch shots) or non-clutch statistics (which remove them). The full models use the 11 predictors and the three interaction terms from the recipe, and the one-variable models use only TS%, the best single predictor in the correlation matrix.
+
+Table 2 shows the results. Removing the clutch shots from the predictors made a clear difference. With TS% alone, the cross-validated R-squared fell from 0.173 to 0.103 and the RMSE rose from 0.0699 to 0.0729, and the full model showed the same pattern (R-squared from 0.154 to 0.084, RMSE from 0.0707 to 0.0737). Those changes are larger than the standard errors, so they are not just noise. This means that roughly 40 percent of the explained variation in the regular season versions came from the shared clutch shots, and not from how the player shoots the rest of the time, so I used the non-clutch predictors for all of the remaining models. The non-clutch models still beat the baseline of 0.0765 (always predicting the average), but only by about 4 to 5 percent.
+
+The one-variable models scored as well as, or slightly better than, the full models in both versions (for example, 0.0729 versus 0.0737 for the non-clutch pair). The gaps are within about one standard error, so the extra predictors and interactions added nothing meaningful, which fits the correlation matrix where TS% was the only predictor strongly related to the outcome. Because the one-variable non-clutch model is simpler and no worse, it represents linear regression in the final model comparison, and the full non-clutch model is kept as its own row.
+
+\newpage
+
+# Model 2: Elastic Net
+
+```{r save-en, eval=FALSE}
+set.seed(42)
+
+en_spec <- linear_reg(penalty = tune(), mixture = tune()) %>%
+  set_engine("glmnet")
+
+en_wf <- workflow() %>%
+  add_model(en_spec) %>%
+  add_recipe(nba_recipe_nc)
+
+en_grid <- grid_regular(
+  penalty(range = c(-5, 0)),     # log10 scale: 0.00001 up to 1
+  mixture(range = c(0, 1)),
+  levels = c(penalty = 20, mixture = 10)
+)
+
+#############################################################################################
+
+en_tune <- tune_grid(en_wf, resamples = nba_folds, grid = en_grid)
+
+dir.create("models", showWarnings = FALSE)
+saveRDS(en_tune, "models/en_tune.rds")
+```
+
+```{r}
+en_tune <- readRDS("models/en_tune.rds")
+
+autoplot(en_tune, metric = "rmse")
+
+show_best(en_tune, metric = "rmse", n = 5) %>%
+  kable(digits = 5, caption = "Top elastic net settings by cross-validated RMSE") %>%
+  kable_styling(latex_options = "hold_position")
+
+best_en <- select_best(en_tune, metric = "rmse")
+
+en_best_row <- show_best(en_tune, metric = "rmse", n = 1)
+
+en_best_tbl <- collect_metrics(en_tune) %>%
+  filter(.config == best_en$.config) %>%
+  select(.metric, mean, std_err) %>%
+  pivot_wider(names_from = .metric, values_from = c(mean, std_err)) %>%
+  mutate(Model = "Elastic net (best)",
+         Penalty = best_en$penalty,
+         Mixture = best_en$mixture) %>%
+  select(Model, Penalty, Mixture,
+         RMSE = mean_rmse, `RMSE SE` = std_err_rmse,
+         `R-squared` = mean_rsq, `R-squared SE` = std_err_rsq)
+
+en_best_tbl %>%
+  kable(digits = 5, caption = "Best elastic net model by cross-validated RMSE") %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+
+I tuned an elastic net model using the non-clutch recipe. The grid had 20 penalty values (from 0.00001 to 1, on a log scale) and 10 mixture values (from 0, pure ridge, to 1, pure lasso), for 200 combinations, and each was scored with 10-fold cross-validation on the training set. I picked the setting with the lowest cross-validated RMSE, which was a penalty of 0.0043 and a mixture of 0.78. Its RMSE was 0.0730 (SE 0.0009) and its R-squared was 0.101. The neighboring settings, including mixtures from 0.67 to 1, scored within 0.00005 of it, far less than the standard error, so the choice among them makes no practical difference.
+
+This is nearly identical to the linear regression models: 0.0729 for non-clutch TS% only and 0.0737 for the full non-clutch model, compared with a baseline of 0.0765 for always predicting the average. Shrinking or removing predictors did not improve prediction, which suggests that non-clutch TS% carries almost all of the usable signal and the other predictors add little.
+
+\newpage
+
+# Model 3: Random Forest
+
+```{r save-rf, eval=FALSE}
+set.seed(42)
+
+rf_spec <- rand_forest(mtry = tune(), min_n = tune(), trees = 500) %>%
+  set_engine("ranger") %>%
+  set_mode("regression")
+
+rf_wf <- workflow() %>%
+  add_model(rf_spec) %>%
+  add_recipe(nba_recipe_nc)
+
+rf_grid <- grid_regular(
+  mtry(range = c(1, 14)),
+  min_n(range = c(5, 40)),
+  levels = c(mtry = 5, min_n = 5)
+)
+
+#############################################################################################
+
+rf_tune <- tune_grid(rf_wf, resamples = nba_folds, grid = rf_grid)
+
+saveRDS(rf_tune, "models/rf_tune.rds")
+```
+
+```{r}
+rf_tune <- readRDS("models/rf_tune.rds")
+
+autoplot(rf_tune, metric = "rmse")
+
+# top 5 settings
+show_best(rf_tune, metric = "rmse", n = 5) %>%
+  select(mtry, min_n, RMSE = mean, `RMSE SE` = std_err) %>%
+  kable(digits = 5, caption = "Top random forest settings by cross-validated RMSE") %>%
+  kable_styling(latex_options = "hold_position")
+
+best_rf <- select_best(rf_tune, metric = "rmse")
+
+#############################################################################################
+
+rf_best_tbl <- collect_metrics(rf_tune) %>%
+  filter(.config == best_rf$.config) %>%
+  select(.metric, mean, std_err) %>%
+  pivot_wider(names_from = .metric, values_from = c(mean, std_err)) %>%
+  mutate(Model = "Random forest (best)",
+         mtry = best_rf$mtry,
+         min_n = best_rf$min_n) %>%
+  select(Model, mtry, min_n,
+         RMSE = mean_rmse, `RMSE SE` = std_err_rmse,
+         `R-squared` = mean_rsq, `R-squared SE` = std_err_rsq)
+
+rf_best_tbl %>%
+  kable(digits = 5, caption = "Best random forest model by cross-validated RMSE") %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+
+I tuned a random forest with 500 trees using the non-clutch recipe. The grid had 5 values of mtry (the number of predictors considered at each split, from 1 to 14) and 5 values of min_n (the minimum number of rows in a node, from 5 to 40), for 25 combinations, and each was scored with 10-fold cross-validation on the training set. I picked the setting with the lowest cross-validated RMSE, which was mtry = 1 and min_n = 5. Its RMSE was 0.0723 (SE 0.0011) and its R-squared was 0.115. The next four best settings were within 0.0003 of it, far less than the standard error, so the choice among them makes no practical difference.
+
+The random forest had the lowest cross-validated RMSE so far, but only by a small margin. Non-clutch TS% alone scored 0.0729, elastic net 0.0730, and the full non-clutch linear model 0.0737, compared with a baseline of 0.0765 for always predicting the average. The forest's advantage over the linear models is smaller than one standard error, so it is not a meaningful improvement. The best setting, mtry = 1, means each split considers only one randomly chosen predictor. That makes the trees very different from each other, so averaging them smooths out noise, which suits an outcome that is mostly luck. Overall, allowing nonlinear patterns and interactions did not help much, which suggests that non-clutch TS% carries nearly all of the predictive signal.
+
+\newpage
+
+# Model 4: Boosted Tree
+
+```{r save-bt, eval=FALSE}
+set.seed(42)
+
+bt_spec <- boost_tree(trees = tune(), learn_rate = tune(), tree_depth = tune()) %>%
+  set_engine("xgboost") %>%
+  set_mode("regression")
+
+bt_wf <- workflow() %>%
+  add_model(bt_spec) %>%
+  add_recipe(nba_recipe_nc)
+
+bt_grid <- grid_regular(
+  trees(range = c(50, 500)),
+  learn_rate(range = c(-3, -1)),
+  tree_depth(range = c(1, 5)),
+  levels = 4
+)
+
+#############################################################################################
+
+bt_tune <- tune_grid(bt_wf, resamples = nba_folds, grid = bt_grid)
+
+saveRDS(bt_tune, "models/bt_tune.rds")
+```
+
+```{r}
+bt_tune <- readRDS("models/bt_tune.rds")
+
+autoplot(bt_tune, metric = "rmse")
+
+# top 5 settings
+show_best(bt_tune, metric = "rmse", n = 5) %>%
+  select(trees, learn_rate, tree_depth, RMSE = mean, `RMSE SE` = std_err) %>%
+  kable(digits = 5, caption = "Top boosted tree settings by cross-validated RMSE") %>%
+  kable_styling(latex_options = "hold_position")
+
+# best model
+best_bt <- select_best(bt_tune, metric = "rmse")
+
+#############################################################################################
+
+bt_best_tbl <- collect_metrics(bt_tune) %>%
+  filter(.config == best_bt$.config) %>%
+  select(.metric, mean, std_err) %>%
+  pivot_wider(names_from = .metric, values_from = c(mean, std_err)) %>%
+  mutate(Model = "Boosted tree (best)",
+         trees = best_bt$trees,
+         learn_rate = best_bt$learn_rate,
+         tree_depth = best_bt$tree_depth) %>%
+  select(Model, trees, learn_rate, tree_depth,
+         RMSE = mean_rmse, `RMSE SE` = std_err_rmse,
+         `R-squared` = mean_rsq, `R-squared SE` = std_err_rsq)
+
+bt_best_tbl %>%
+  kable(digits = 5, caption = "Best boosted tree model by cross-validated RMSE") %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+
+I tuned a gradient boosted tree model using the non-clutch recipe. The grid had 4 values each of the number of trees (from 50 to 500), the learning rate (from 0.001 to 0.1, on a log scale), and the tree depth (from 1 to 5), for 64 combinations, and each was scored with 10-fold cross-validation on the training set. I picked the setting with the lowest cross-validated RMSE, which was 500 trees, a learning rate of 0.022, and a tree depth of 1. Its RMSE was 0.0731 (SE 0.0009) and its R-squared was 0.094. The next four best settings were within 0.00015 of it, far less than the standard error, so the choice among them makes no practical difference.
+
+The boosted tree did not improve on the other models. Its RMSE of 0.0731 is about the same as elastic net (0.0730) and the linear model using non-clutch TS% alone (0.0729), and slightly worse than the random forest (0.0723), compared with a baseline of 0.0765 for always predicting the average. The best settings used very shallow trees (depth 1 or 2 in the top five), and a depth of 1 means the model has no interactions between predictors at all. This fits the other results: allowing more complex patterns did not help, which suggests that non-clutch TS% carries nearly all of the usable signal.
+
+\newpage
+
+# Model 5: Pruned Decision Tree
+
+```{r save-dt, eval=FALSE}
+set.seed(42)
+
+dt_spec <- decision_tree(cost_complexity = tune(), tree_depth = tune()) %>%
+  set_engine("rpart") %>%
+  set_mode("regression")
+
+dt_wf <- workflow() %>%
+  add_model(dt_spec) %>%
+  add_recipe(nba_recipe_nc)
+
+dt_grid <- grid_regular(
+  cost_complexity(range = c(-5, -1)),
+  tree_depth(range = c(2, 10)),
+  levels = c(cost_complexity = 10, tree_depth = 5)
+)
+
+#############################################################################################
+
+dt_tune <- tune_grid(dt_wf, resamples = nba_folds, grid = dt_grid)
+
+saveRDS(dt_tune, "models/dt_tune.rds")
+```
+
+```{r}
+dt_tune <- readRDS("models/dt_tune.rds")
+
+autoplot(dt_tune, metric = "rmse")
+
+#############################################################################################
+
+show_best(dt_tune, metric = "rmse", n = 5) %>%
+  select(cost_complexity, tree_depth, RMSE = mean, `RMSE SE` = std_err) %>%
+  kable(digits = 5, caption = "Top pruned tree settings by cross-validated RMSE") %>%
+  kable_styling(latex_options = "hold_position")
+
+best_dt <- select_best(dt_tune, metric = "rmse")
+
+#############################################################################################
+
+dt_best_tbl <- collect_metrics(dt_tune) %>%
+  filter(.config == best_dt$.config) %>%
+  select(.metric, mean, std_err) %>%
+  pivot_wider(names_from = .metric, values_from = c(mean, std_err)) %>%
+  mutate(Model = "Pruned tree (best)",
+         cost_complexity = best_dt$cost_complexity,
+         tree_depth = best_dt$tree_depth) %>%
+  select(Model, cost_complexity, tree_depth,
+         RMSE = mean_rmse, `RMSE SE` = std_err_rmse,
+         `R-squared` = mean_rsq, `R-squared SE` = std_err_rsq)
+
+dt_best_tbl %>%
+  kable(digits = 5, caption = "Best pruned tree model by cross-validated RMSE") %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+I tuned a pruned decision tree using the non-clutch recipe. The grid had 10 values of cost complexity, the pruning penalty (from 0.00001 to 0.1, on a log scale), and 5 values of tree depth (from 2 to 10), for 50 combinations, and each was scored with 10-fold cross-validation on the training set. I picked the setting with the lowest cross-validated RMSE, which was a cost complexity of 0.00001 and a tree depth of 2. Its RMSE was 0.0731 (SE 0.0010) and its R-squared was 0.100.
+
+The pruned tree performed about the same as the other models. Its RMSE matches the boosted tree (0.0731) and is within 0.0002 of elastic net (0.0730) and the linear model using non-clutch TS% alone (0.0729). The random forest was slightly lower (0.0723), and the full non-clutch linear model slightly higher (0.0737). All of them improve on the baseline of 0.0765 for always predicting the average by roughly 4 to 5.5 percent. The best tree is very small, with a depth of 2, so it has at most four leaves. Because the depth limit already keeps the tree small, the pruning penalty had almost nothing left to trim, which is why the smallest penalty in the grid scored best. A tree this simple matching the more flexible models suggests the signal in this data is thin and mostly comes from non-clutch TS%.
+
+\newpage
+
+# Model 6: Neural Network
+
+```{r save-nn, eval=FALSE}
+set.seed(42)
+
+nn_spec <- mlp(hidden_units = tune(), penalty = tune(), epochs = 200) %>%
+  set_engine("nnet") %>%
+  set_mode("regression")
+
+nn_wf <- workflow() %>%
+  add_model(nn_spec) %>%
+  add_recipe(nba_recipe_nc)
+
+nn_grid <- grid_regular(
+  hidden_units(range = c(1, 10)),
+  penalty(range = c(-4, 1)),
+  levels = c(hidden_units = 5, penalty = 5)
+)
+
+#############################################################################################
+
+nn_tune <- tune_grid(nn_wf, resamples = nba_folds, grid = nn_grid)
+
+saveRDS(nn_tune, "models/nn_tune.rds")
+```
+
+```{r}
+nn_tune <- readRDS("models/nn_tune.rds")
+
+autoplot(nn_tune, metric = "rmse")
+
+#############################################################################################
+
+show_best(nn_tune, metric = "rmse", n = 5) %>%
+  select(hidden_units, penalty, RMSE = mean, `RMSE SE` = std_err) %>%
+  kable(digits = 5, caption = "Top neural network settings by cross-validated RMSE") %>%
+  kable_styling(latex_options = "hold_position")
+
+best_nn <- select_best(nn_tune, metric = "rmse")
+
+#############################################################################################
+
+nn_best_tbl <- collect_metrics(nn_tune) %>%
+  filter(.config == best_nn$.config) %>%
+  select(.metric, mean, std_err) %>%
+  pivot_wider(names_from = .metric, values_from = c(mean, std_err)) %>%
+  mutate(Model = "Neural network (best)",
+         hidden_units = best_nn$hidden_units,
+         penalty = best_nn$penalty) %>%
+  select(Model, hidden_units, penalty,
+         RMSE = mean_rmse, `RMSE SE` = std_err_rmse,
+         `R-squared` = mean_rsq, `R-squared SE` = std_err_rsq)
+
+nn_best_tbl %>%
+  kable(digits = 5, caption = "Best neural network model by cross-validated RMSE") %>%
+  kable_styling(latex_options = "hold_position")
+
+```
+
+I tuned a single-hidden-layer neural network using the non-clutch recipe, trained for 200 epochs. The grid had 5 values of hidden units (from 1 to 10) and 5 values of the weight decay penalty (from 0.0001 to 10, on a log scale), for 25 combinations, and each was scored with 10-fold cross-validation on the training set. I picked the setting with the lowest cross-validated RMSE, which was 10 hidden units and a penalty of 0.56. Its RMSE was 0.0734 (SE 0.0008) and its R-squared was 0.086. All five of the best settings used the same penalty and had RMSEs within 0.0002 of each other, so the number of hidden units made no practical difference, and even a single hidden unit performed about as well.
+
+The neural network did not improve on the other models. Its RMSE falls between the linear model using non-clutch TS% alone (0.0729) and the full non-clutch linear model (0.0737), and it is about 4 percent better than the baseline of 0.0765 for always predicting the average. The best settings used a fairly strong penalty, which shrinks the network's weights toward a simple model. Like the other flexible models, the network could not find patterns beyond what non-clutch TS% already provides, which is what we would expect when the outcome is mostly noise.
+
+\newpage
+
+
+
+# Picking A Model for Testing
+
+```{r}
+
+options(knitr.kable.NA = "")
+
+lm_row <- function(res, name) {
+  collect_metrics(res) %>%
+    select(.metric, mean, std_err) %>%
+    pivot_wider(names_from = .metric, values_from = c(mean, std_err)) %>%
+    mutate(Model = name) %>%
+    select(Model, RMSE = mean_rmse, `RMSE SE` = std_err_rmse,
+           `R-squared` = mean_rsq, `R-squared SE` = std_err_rsq)
+}
+
+strip <- function(tbl) {
+  tbl %>% select(Model, RMSE, `RMSE SE`, `R-squared`, `R-squared SE`)
+}
+
+baseline_row <- tibble(
+  Model = "Baseline (always predict the mean)",
+  RMSE = sd(nba_train$CL_TS_PCT),
+  `RMSE SE` = NA_real_,
+  `R-squared` = 0,
+  `R-squared SE` = NA_real_
+)
+
+final_compare <- bind_rows(
+  lm_row(simple_nc_res, "Linear regression (NC TS% only)"),
+  lm_row(lm_res_nc, "Linear regression (full, non-clutch)"),
+  strip(en_best_tbl),
+  strip(rf_best_tbl),
+  strip(bt_best_tbl),
+  strip(dt_best_tbl),
+  strip(nn_best_tbl),
+  baseline_row
+) %>%
+  arrange(RMSE)
+
+final_compare %>%
+  kable(digits = 5, caption = "Cross-validated results for all models, best RMSE first") %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+
+Table 13 shows the cross-validated RMSE and R-squared for every model, with the best settings from tuning. All seven models scored between 0.0723 and 0.0737, a spread of about 0.0014, which is only slightly larger than the standard error of any one of them (about 0.001). Every model improved on the baseline of 0.0765, which is the RMSE from always predicting the average clutch TS%, by roughly 4 to 5.5 percent. The random forest had the lowest cross-validated RMSE (0.0723), and linear regression using non-clutch TS% alone was next (0.0729). Because the models are so close, I chose two finalists to evaluate on the test set: the random forest, as the best scorer, and the one-predictor linear regression, as the simplest model and one that is within noise of the best. Choosing these two before looking at the test set keeps the test set a fair final check.
+
+\newpage
+
+
+
+# Running the Two Finalist Models on the Test Set
+
+```{r}
+
+set.seed(42)
+
+# rebuild the random forest workflow
+rf_spec <- rand_forest(mtry = tune(), min_n = tune(), trees = 500) %>%
+  set_engine("ranger") %>%
+  set_mode("regression")
+
+rf_wf <- workflow() %>%
+  add_model(rf_spec) %>%
+  add_recipe(nba_recipe_nc)
+
+# best settings come from the saved tuning results (rf_tune loaded earlier from the .rds)
+best_rf <- select_best(rf_tune, metric = "rmse")
+
+# random forest finalist: lock in the best settings, train on all training data, score on test
+rf_final_wf <- finalize_workflow(rf_wf, best_rf)
+rf_final <- last_fit(rf_final_wf, split = nba_split)
+
+#############################################################################################
+
+# linear regression finalist (nothing to tune)
+lm_final <- last_fit(simple_nc_wf, split = nba_split)
+
+#############################################################################################
+
+# reference point: always guess the training mean for every test row
+baseline_rmse <- sqrt(mean((nba_test$CL_TS_PCT - mean(nba_train$CL_TS_PCT))^2))
+
+test_results <- bind_rows(
+  collect_metrics(rf_final) %>% mutate(Model = "Random forest"),
+  collect_metrics(lm_final) %>% mutate(Model = "Linear regression (NC TS% only)")
+) %>%
+  select(Model, .metric, .estimate) %>%
+  pivot_wider(names_from = .metric, values_from = .estimate) %>%
+  select(Model, `Test RMSE` = rmse, `Test R-squared` = rsq) %>%
+  add_row(Model = "Baseline (training mean)",
+          `Test RMSE` = baseline_rmse,
+          `Test R-squared` = NA)
+
+options(knitr.kable.NA = "NA")
+
+test_results %>%
+  kable(digits = 5, caption = "Test set results for the two finalist models and a baseline") %>%
+  kable_styling(latex_options = "hold_position")
+
+
+```
+
+On the test set, the random forest had an RMSE of 0.0806 (R-squared 0.044) and the linear model had an RMSE of 0.0794 (R-squared 0.069). Both are higher than their cross-validated RMSEs. The random forest's increase (0.0083) is larger than the linear model's (0.0066), which could mean a small amount of overfitting. However, the linear model uses a single predictor and rose by almost as much, so most of the gap probably reflects the test set being a harder, noisier sample (only about 148 rows) and not the forest overfitting. Part of the forest's gap may also come from choosing its settings as the best of 25 cross-validated combinations, which tends to make its cross-validated score a little optimistic.
+
+For reference, always predicting the training mean gives a test RMSE of 0.0823, which is higher than the training standard deviation (0.0765), so the test set was a more spread-out sample than the training data. Against that baseline, the random forest is about 2 percent better and the linear model about 3.5 percent better. The linear model scored slightly better on the test set, but with only about 148 test rows, the difference between the two finalists is within noise, and neither can be called clearly better. Overall, both models beat guessing the average by only a few percent on unseen data, which is a small but real effect and is consistent with clutch TS% being mostly luck.
+
+\newpage
+
+# Conclusion
+
+This project asked how much of a player's clutch TS% can be predicted from how he plays outside of clutch time, using 737 player-seasons from 2016-17 to 2025-26. Non-clutch TS% was the only predictor with a meaningful correlation with the outcome (r = 0.30). Removing the clutch shots from the predictors lowered the one-variable linear regression R-squared from 0.173 to 0.103, which showed that the overlap between clutch and regular season statistics was inflating the relationship. Six types of models were fit with 10-fold cross-validation, and five of them were tuned, and all non-clutch predictor models scored between 0.0723 and 0.0737 RMSE, roughly 4 to 5.5 percent better than the baseline of 0.0765 from always predicting the average. The random forest had the lowest cross-validated RMSE (0.0723), followed by linear regression with non-clutch TS% alone (0.0729), but the gaps are about the size of one standard error, so no model was clearly best.
+
+I chose the random forest and the one-variable linear regression as finalists before looking at the test set. On the test set they had RMSEs of 0.0806 and 0.0794 (R-squared 0.044 and 0.069), compared with 0.0823 for the baseline, so they beat guessing the average by about 2 and 3.5 percent. Neither finalist was clearly better. More flexible models did not help, which suggests that non-clutch TS% carries nearly all of the usable signal and that the rest of clutch TS% is mostly luck and small-sample noise, in line with the low season-to-season reliability (r = 0.19). In this data, a player's clutch shooting efficiency looks mostly like his normal shooting efficiency plus noise.
+
+Ideas for extending this project are in the next section.
+
+\newpage
+
+# Limitations and Future Work
+
+The biggest limitation is that clutch TS% is a very noisy outcome. It is calculated from only a few dozen shots per player-season, and its season-to-season correlation is only 0.19, so much of what any model is trying to predict is luck. That puts a ceiling on how well any model can do, which is consistent with all of the models landing close to the baseline. The 40-attempt cutoff reduced this noise, but it also means the results apply to players who take many clutch shots, not to the whole league, and players who rarely get the ball in clutch time are left out.
+
+A second limitation is that the same player appears in several rows. The 737 player-seasons come from 223 players, about 3 seasons each. Players do change from year to year, so a player's seasons are not identical, but they are still similar, since a player keeps much of his shooting skill, role, and style. This matters because of how the models are evaluated. In a random split or cross-validation fold, some of a player's seasons can land in the training data and others in the held-out data, so the model is partly being tested on players it has already seen. Predicting a player it has seen before is easier than predicting a brand new player, so the cross-validation and test results may be a little too optimistic. Because the models' results were already modest, I do not think this changes the main conclusion, but splitting by player, so that all of a player's seasons stay together, would give a cleaner test.
+
+Finally, the results depend on a few choices. Clutch is defined as the last five minutes with the score within five points, with leading and trailing situations combined, and other definitions could give different results. The data cover only the 2016-17 to 2025-26 seasons, and I tested only three interaction terms, which I chose in advance.
+
+For future work, the models could be extended in a few directions. One is to look at clutch performance in a single game, for example how well a player will shoot in a given game's clutch time based on his non-clutch statistics in that game and his data from before. A challenge is that one game has only a handful of clutch shots, so this outcome would be even noisier than the season-level one used here. Another is to add predictors beyond the ones in this project, such as home versus away, player height and weight, and time of season (is clutch performance affected by accumulated fatigue over the year?), and to see how these interact with the predictors used here. Shot-level data on shot location, shot difficulty, and defenders could show whether any clutch signal exists beyond a player's normal shooting efficiency.
+
+There are also ways to improve the design itself. Splitting the data by player would test whether the repeated-player issue matters. Weighting each player-season by its number of clutch attempts would let rows based on more shots count more than rows based on fewer. Separating leading and trailing situations, or trying other definitions of clutch, would show whether the results depend on how clutch time was defined.
+
+
+
+\newpage
+
+# References
+
+National Basketball Association. (n.d.). *NBA stats* [Data set]. Retrieved November 20, 2026, from https://www.nba.com/stats
+
+Patel, S. (n.d.). *nba_api* (Version 1.12.0) [Computer software]. GitHub. https://github.com/swar/nba_api
+
+
